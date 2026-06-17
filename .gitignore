@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local credentials and browser session state.
+service_account.json
+session.json
+
+# Runtime artifacts.
+*.log
+debug_*.png
