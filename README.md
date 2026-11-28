@@ -1,45 +1,36 @@
 # Alumni LinkedIn Sync
 
-Python automation for keeping an alumni tracker current without manually searching every profile.
+Python automation for keeping a Google Sheets alumni tracker current **without fighting LinkedIn's anti-bot restrictions**.
 
-The tool reads a Google Sheets alumni database, finds likely LinkedIn profile matches through configurable search APIs, scores candidate quality, and updates job-status fields only when confidence is high enough. Ambiguous matches are routed for human review instead of being written blindly.
+By default, the pipeline runs in **Search-First mode (`--mode search`)**: it discovers likely LinkedIn profile URLs via official Search APIs (SerpAPI, Google Custom Search, or Bing), scores candidate confidence, and extracts current **role, company, location, and employment status** directly from indexed search metadata (`pagemap` / `metatags` / `rich_snippet` / title & snippet patterns)—requiring **zero LinkedIn login, zero browser scraping, and zero account ban risk**.
+
+For edge cases where search snippets omit job details, an opt-in **Playwright fallback (`--mode hybrid` or `--mode browser`)** reuses a single browser session and includes an **authwall/challenge circuit-breaker** that immediately pauses browser scraping to protect your LinkedIn account.
 
 ## Why It Matters
 
-Alumni databases get stale quickly, especially when job titles, companies, and locations change across hundreds of rows. This project turns a manual research workflow into a controlled data pipeline with review gates, dry-run support, and conservative update behavior.
+Alumni databases decay quickly across hundreds of rows, while direct browser scraping against LinkedIn is fragile and risks account restrictions. This project turns manual alumni tracking into a resilient data pipeline with:
 
-## What It Does
-
-- Finds LinkedIn candidates for alumni rows with missing, stale, or broken data.
-- Scores candidates using name, school, department, and known company signals.
-- Writes low-confidence matches to review columns instead of overwriting clean data.
-- Scrapes high-confidence profiles for current company, role, location, and status.
-- Preserves existing values when scraped fields are blank.
-- Records row-level status, notes, and last-checked dates for repeatable follow-up.
-
-## Tech Stack
-
-- Python
-- Google Sheets API via `gspread`
-- Playwright browser automation
-- `linkedin-scraper`
-- SerpAPI, Google Custom Search, or Bing Web Search
-- `python-dotenv` for local configuration
+- **Zero-Browser Default (`--mode search`)**: Extracts structured career fields straight from Search API metadata.
+- **Confidence Review Gates**: Ambiguous matches (`score < MATCH_THRESHOLD`) go to `NEEDS_REVIEW` columns instead of overwriting clean data.
+- **Batched Google Sheets Writes + Retry/Backoff**: Buffers row updates into `batch_update` calls and retries `429` / `5xx` responses with exponential backoff so large sheets never crash mid-run.
+- **Opt-In Browser Circuit-Breaker**: Reuses one browser context across rows and halts browser automation immediately if LinkedIn serves a login wall or verification screen.
 
 ## Sheet Layout
 
-The script expects the main alumni table to use this layout:
+The script expects the main alumni worksheet (`DATABASE` by default, data starting on row 5) to use this layout:
 
 | Column | Field |
 | --- | --- |
+| `B` / `C` | Student ID (`NPM`) / Alumni Name |
 | `H` | LinkedIn URL |
-| `L` | Current status |
+| `I` | Known / Internship Company (used as a search & scoring signal) |
+| `L` | Current status (`Kerja`, `Studi Lanjut`, `Belum Diketahui`) |
 | `M` | Company / institution |
 | `N` | Position / role |
 | `O` | City / country |
-| `S` | Data source |
+| `S` | Data source (`LinkedIn`) |
 | `T` | Updated date |
-| `U:Z` | Automation status, confidence, notes, and review fields |
+| `U:Z` | Candidate summary, confidence score, match status, enrichment status, last checked date, and notes |
 
 ## Setup
 
@@ -47,57 +38,64 @@ The script expects the main alumni table to use this layout:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python -m playwright install chromium
 Copy-Item .env.example .env
 ```
 
-Then update `.env` with:
+Update `.env` with:
 
-- Your Google Sheet ID.
-- A Google Cloud service-account JSON path.
-- At least one configured search provider key.
-- A LinkedIn session file generated locally.
+- `SPREADSHEET_ID` and `GOOGLE_SERVICE_ACCOUNT_FILE` (Google Cloud service-account JSON).
+- At least one search provider key (`SERPAPI_API_KEY`, `GOOGLE_SEARCH_API_KEY` + `GOOGLE_SEARCH_CX`, or `BING_SEARCH_API_KEY`).
 
-Create the LinkedIn browser session:
+*(Optional — only if you plan to use `--mode hybrid` or `--mode browser`)*:
 
 ```powershell
+pip install -r requirements-browser.txt
+python -m playwright install chromium
 python .\create_linkedin_session.py
 ```
 
 ## Usage
 
-Find profile candidates without scraping:
+Run in default **Search-First mode** (no LinkedIn browser automation):
 
 ```powershell
-python .\sync_alumni_linkedin.py --discover-only --limit 20
+python .\sync_alumni_linkedin.py --limit 25
 ```
 
-Preview planned writes:
+Preview planned sheet updates without writing:
 
 ```powershell
 python .\sync_alumni_linkedin.py --dry-run --limit 20
 ```
 
-Process rows that are stale, missing, or broken:
+Find and score profile URLs without enriching job fields:
 
 ```powershell
-python .\sync_alumni_linkedin.py --limit 20
+python .\sync_alumni_linkedin.py --discover-only --limit 20
 ```
 
-Re-check all valid alumni rows:
+Retry only incomplete rows (`PARTIAL`, `ERROR`, `BLOCKED_AUTHWALL`) using Hybrid mode:
 
 ```powershell
-python .\sync_alumni_linkedin.py --force
+python .\sync_alumni_linkedin.py --mode hybrid --retry-incomplete --limit 15
+```
+
+Force a full refresh across all alumni rows with custom Sheets batch size:
+
+```powershell
+python .\sync_alumni_linkedin.py --force --batch-size 20
+```
+
+## Running Tests
+
+```powershell
+python -m unittest discover -s tests -v
 ```
 
 ## Safety Behavior
 
-- Clean rows are skipped by default.
-- Terminal states are not retried every run unless `--force` is used.
-- Low-confidence results are marked `NEEDS_REVIEW`.
-- Failed rows get `ERROR` plus notes for later diagnosis.
-- Local credentials and session files are excluded through `.gitignore`.
-
-## Recruiter Notes
-
-This project demonstrates practical automation, API integration, data-quality controls, and stakeholder-aware workflow design. It was built for a real operations-style data maintenance problem where accuracy matters more than blind throughput.
+- Clean, recently checked rows are skipped by default (`ONLY_STALE_AFTER_DAYS=60`).
+- Low-confidence candidates are marked `NEEDS_REVIEW` without touching columns `H` or `L:T`.
+- Existing non-empty sheet values (`company`, `role`, `location`) are preserved whenever an extracted field is blank.
+- Uncommitted buffered sheet updates are automatically flushed in a `finally` block if a run stops early.
+- Local credentials and session files (`.env`, `service_account.json`, `session.json`) are excluded via `.gitignore`.
