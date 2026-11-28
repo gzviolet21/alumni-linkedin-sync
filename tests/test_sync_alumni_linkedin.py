@@ -102,7 +102,7 @@ class SearchMetadataExtractionTests(unittest.TestCase):
             "Belum Diketahui",
         )
 
-    def test_detects_graduate_student_as_studi_lanjut(self) -> None:
+    def test_detects_graduate_student_as_s2_s3(self) -> None:
         result = {
             "link": "https://www.linkedin.com/in/grad-student/",
             "title": "Dimas Pratama - Master Student - Delft University of Technology | LinkedIn",
@@ -113,8 +113,38 @@ class SearchMetadataExtractionTests(unittest.TestCase):
         self.assertEqual(profile["company"], "Delft University of Technology")
         self.assertEqual(
             sync.infer_employment_status(profile["role"], profile["company"]),
-            "Studi Lanjut",
+            "S2/S3",
         )
+
+    def test_detects_url_name_mismatch_and_cleans_at_company_headline(self) -> None:
+        self.assertIsNotNone(
+            sync.detect_url_name_mismatch(
+                "BIANCA FABIOLA ZAFIRA MARTAWARDAYA",
+                "https://www.linkedin.com/in/haiqasabrinaramadhani100",
+            )
+        )
+        self.assertIsNone(
+            sync.detect_url_name_mismatch(
+                "MUHAMMAD DAFFA BRYANT PUTRAPRASETYO",
+                "https://www.linkedin.com/in/mdaffabryantp",
+            )
+        )
+        row = _make_row(
+            COL_STATUS="Belum Diketahui",
+            COL_COMPANY="nan",
+            COL_ROLE="Innovation Planning @Unilever | Bioprocess Engineering Fresh Graduate at University of Indonesia",
+        )
+        cleaned, notes = sync.clean_existing_row_fields(row)
+        self.assertEqual(cleaned["company"], "Unilever")
+        self.assertEqual(cleaned["role"], "Innovation Planning")
+        self.assertEqual(cleaned["status"], "Kerja")
+        self.assertTrue(notes)
+
+    def test_prodi_aware_queries_for_bioprocess(self) -> None:
+        queries = sync.build_queries("Adella Nazwa", "ParagonCorp", prodi="TB Reguler")
+        joined = " ".join(queries)
+        self.assertIn("Bioprocess Engineering", joined)
+        self.assertIn("Teknik Bioproses", joined)
 
 
 class SheetsBatchAndRetryTests(unittest.TestCase):

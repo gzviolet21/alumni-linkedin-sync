@@ -7,6 +7,8 @@ __pycache__/
 service_account.json
 session.json
 
-# Runtime artifacts.
+# Runtime artifacts and local alumni data exports.
 *.log
 debug_*.png
+data/
+*.csv

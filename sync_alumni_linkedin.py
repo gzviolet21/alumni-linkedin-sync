@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import csv
 import os
 import random
 import re
@@ -18,8 +19,13 @@ from dotenv import load_dotenv
 HEADER_ROW = 3
 FIRST_DATA_ROW = 5
 
+COL_NO = 1
 COL_NPM = 2
 COL_NAME = 3
+COL_ANGKATAN = 4
+COL_PRODI = 5
+COL_IPK = 6
+COL_RG = 7
 COL_LINKEDIN_URL = 8
 COL_INTERNSHIP_COMPANY = 9
 COL_STATUS = 12
@@ -35,12 +41,24 @@ COL_SCRAPE_STATUS = 24
 COL_LAST_CHECKED = 25
 COL_NOTES = 26
 
+AUTO_REVIEW_HEADERS = [
+    "LinkedIn Candidates",
+    "Match Confidence",
+    "Match Status",
+    "Enrichment Status",
+    "Last Checked",
+    "Automation Notes",
+]
+
+PLACEHOLDER_VALUES = {"nan", "none", "null", "n/a", "-", "--"}
 RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
-TERMINAL_MATCH_STATUSES = {"NO_CANDIDATE", "NEEDS_REVIEW", "LOW_CONFIDENCE"}
+TERMINAL_MATCH_STATUSES = {"NO_CANDIDATE", "NEEDS_REVIEW", "LOW_CONFIDENCE", "URL_MISMATCH"}
 TERMINAL_SCRAPE_STATUSES = {"OK", "PARTIAL", "ERROR", "SKIPPED", "BLOCKED_AUTHWALL"}
 
 EDUCATION_KEYWORDS = (
     "universitas indonesia",
+    "university of indonesia",
+    "university of infonesia",
     "university",
     "universitas",
     "institut teknologi",
@@ -49,9 +67,17 @@ EDUCATION_KEYWORDS = (
     "faculty of",
     "fakultas",
     "departemen teknik",
+    "bioprocess engineering",
+    "chemical engineering",
+    "fresh graduate",
+    "freshgraduate",
+    "undergraduate",
 )
 GRADUATE_STUDY_KEYWORDS = (
     "master student",
+    "master's student",
+    "msc ",
+    "ms student",
     "graduate student",
     "doctoral",
     "phd",
@@ -60,6 +86,8 @@ GRADUATE_STUDY_KEYWORDS = (
     "mahasiswa s2",
     "mahasiswa s3",
     "postgraduate",
+    "(s2)",
+    "(s3)",
 )
 ACADEMIC_STAFF_KEYWORDS = (
     "lecturer",
@@ -70,6 +98,11 @@ ACADEMIC_STAFF_KEYWORDS = (
     "researcher",
     "peneliti",
     "postdoctoral",
+)
+WRONG_MAJOR_KEYWORDS = (
+    "computer science student",
+    "broadcasting communication",
+    "global telecommunications & technology leader",
 )
 AUTHWALL_URL_MARKERS = (
     "/login",
@@ -118,9 +151,16 @@ def env_str(name: str, default: str) -> str:
     return value if value else default
 
 
-def cell(row: list[str], column: int) -> str:
+def raw_cell(row: list[str], column: int) -> str:
     idx = column - 1
     return row[idx].strip() if idx < len(row) else ""
+
+
+def cell(row: list[str], column: int) -> str:
+    value = raw_cell(row, column)
+    if value.lower() in PLACEHOLDER_VALUES:
+        return ""
+    return value
 
 
 def clean_linkedin_url(url: str) -> str:
@@ -133,7 +173,6 @@ def clean_linkedin_url(url: str) -> str:
     combined = (parts.netloc + parts.path).lower()
     if "linkedin.com/in/" not in combined:
         return raw
-    # Normalize regional subdomains like id.linkedin.com to www.linkedin.com
     netloc = "www.linkedin.com" if parts.netloc.lower().endswith("linkedin.com") else parts.netloc
     slug_match = re.search(r"(/in/[^/?#]+)", parts.path)
     path = (slug_match.group(1) if slug_match else parts.path.rstrip("/")) + "/"
@@ -147,15 +186,67 @@ def linkedin_slug(url: str) -> str:
 
 
 def is_alumni_data_row(row: list[str]) -> bool:
-    return bool(cell(row, COL_NPM) and cell(row, COL_NAME))
+    npm = cell(row, COL_NPM)
+    name = cell(row, COL_NAME)
+    return bool(npm and npm.isdigit() and name)
 
 
 def parse_sheet_date(value: str) -> datetime | None:
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y"):
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%m/%d/%Y"):
         try:
             return datetime.strptime(value, fmt)
         except ValueError:
             pass
+    return None
+
+
+def format_sheet_date(d: date | None = None) -> str:
+    return (d or date.today()).strftime("%d/%m/%Y")
+
+
+def tokenize_name(name: str) -> list[str]:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", name.lower())
+    return [part for part in cleaned.split() if len(part) > 1]
+
+
+def detect_url_name_mismatch(name: str, linkedin_url: str, headline: str = "") -> str | None:
+    """Returns a reason string if the LinkedIn URL slug or headline clearly belongs to another person."""
+    slug = linkedin_slug(linkedin_url).lower()
+    if not slug:
+        return None
+
+    # Strip LinkedIn's trailing random hex/numeric suffix (e.g. -80a3ab176)
+    slug_core = re.sub(r"-[0-9a-f]{6,}$", "", slug)
+    slug_alnum = re.sub(r"[^a-z0-9]", "", slug_core)
+    name_parts = [p for p in tokenize_name(name) if p not in {"muhammad", "muhamad", "putri", "putra", "br", "bin"}]
+    if not name_parts:
+        name_parts = tokenize_name(name)
+
+    matched = False
+    for part in name_parts:
+        if len(part) >= 3 and part in slug_alnum:
+            matched = True
+            break
+        if len(part) >= 4 and part[:4] in slug_alnum:
+            matched = True
+            break
+
+    # Also allow concatenated initials + first/last name (e.g., "mdaffabryantp" or "syahlazn" or "varrelar")
+    if not matched and len(slug_alnum) >= 4:
+        all_parts = tokenize_name(name)
+        for part in all_parts:
+            if len(part) >= 4 and part[:4] in slug_alnum:
+                matched = True
+                break
+
+    if not matched:
+        return f"URL slug '{slug_core}' has no overlap with name '{name}'"
+
+    headline_lower = (headline or "").lower()
+    for bad_marker in WRONG_MAJOR_KEYWORDS:
+        if bad_marker in headline_lower:
+            return f"Headline contains likely non-DTK profile marker ('{bad_marker}')"
+
     return None
 
 
@@ -169,9 +260,12 @@ def row_needs_fix(
     role = cell(row, COL_ROLE)
     match_status = cell(row, COL_MATCH_STATUS).upper()
     scrape_status = cell(row, COL_SCRAPE_STATUS).upper()
-    last_checked = parse_sheet_date(cell(row, COL_LAST_CHECKED))
+    last_checked = parse_sheet_date(cell(row, COL_LAST_CHECKED) or cell(row, COL_UPDATED_AT))
 
     if retry_incomplete and scrape_status in {"PARTIAL", "ERROR", "BLOCKED_AUTHWALL", "PENDING"}:
+        return True
+
+    if raw_cell(row, COL_COMPANY).lower() in PLACEHOLDER_VALUES:
         return True
 
     stale = True
@@ -181,7 +275,6 @@ def row_needs_fix(
     if stale:
         return True
 
-    # Fresh terminal states should not be retried every run.
     if match_status in TERMINAL_MATCH_STATUSES:
         return False
     if scrape_status in TERMINAL_SCRAPE_STATUSES:
@@ -191,7 +284,7 @@ def row_needs_fix(
 
 
 # ---------------------------------------------------------------------------
-# Retry & Batched Google Sheets Helpers
+# Retry & Batched Writers (Google Sheets + Local CSV)
 # ---------------------------------------------------------------------------
 
 
@@ -297,6 +390,73 @@ class SheetBatchWriter:
         self.total_ranges_written += len(payload)
         self._pending.clear()
         self._queued_rows.clear()
+
+
+def _col_letters_to_index(letters: str) -> int:
+    idx = 0
+    for ch in letters.upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+class CsvBatchWriter:
+    """Applies A1 range updates in memory to a CSV table and saves to output_path on flush()."""
+
+    def __init__(self, rows: list[list[str]], output_path: str, *, dry_run: bool = False) -> None:
+        self.rows = [list(r) for r in rows]
+        self.output_path = output_path
+        self.dry_run = dry_run
+        self.total_flushes = 0
+        self.total_ranges_written = 0
+
+        # Ensure header row (row 3) has U:Z labels if extending a 20-column export.
+        if len(self.rows) >= HEADER_ROW:
+            header = self.rows[HEADER_ROW - 1]
+            if len(header) < COL_NOTES:
+                header.extend([""] * (COL_NOTES - len(header)))
+            for offset, label in enumerate(AUTO_REVIEW_HEADERS):
+                col_idx = COL_CANDIDATES - 1 + offset
+                if not header[col_idx].strip():
+                    header[col_idx] = label
+
+    def queue(self, row_number: int, range_name: str, values: list[list[Any]]) -> None:
+        if self.dry_run:
+            print(f"DRY RUN update {range_name}: {values}")
+            return
+        match = re.match(r"^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$", range_name.upper())
+        if not match:
+            raise ValueError(f"Unsupported A1 range: {range_name}")
+        start_col = _col_letters_to_index(match.group(1))
+        start_row = int(match.group(2))
+        for r_offset, row_vals in enumerate(values):
+            target_row_idx = start_row - 1 + r_offset
+            while len(self.rows) <= target_row_idx:
+                self.rows.append([])
+            target_row = self.rows[target_row_idx]
+            needed_len = start_col - 1 + len(row_vals)
+            if len(target_row) < needed_len:
+                target_row.extend([""] * (needed_len - len(target_row)))
+            for c_offset, val in enumerate(row_vals):
+                target_row[start_col - 1 + c_offset] = "" if val is None else str(val)
+        self.total_ranges_written += 1
+
+    def maybe_flush(self) -> None:
+        pass
+
+    def flush(self) -> None:
+        if self.dry_run:
+            return
+        parent = os.path.dirname(self.output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(self.output_path, "w", encoding="utf-8-sig", newline="") as handle:
+            csv.writer(handle).writerows(self.rows)
+        self.total_flushes += 1
+
+
+def load_csv_rows(csv_path: str) -> list[list[str]]:
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as handle:
+        return list(csv.reader(handle))
 
 
 def connect_sheet() -> Any:
@@ -436,26 +596,23 @@ def result_snippet(result: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Candidate Discovery & Scoring
+# Candidate Discovery & Scoring (Prodi-Aware: TK & TB)
 # ---------------------------------------------------------------------------
 
 
-def build_queries(name: str, known_company: str) -> list[str]:
+def build_queries(name: str, known_company: str, prodi: str = "") -> list[str]:
     queries = []
     if known_company:
         queries.append(f'site:linkedin.com/in "{name}" "{known_company}"')
-    queries.extend(
-        [
-            f'site:linkedin.com/in "{name}" "Universitas Indonesia"',
-            f'site:linkedin.com/in "{name}" "Teknik Kimia"',
-            f'site:linkedin.com/in "{name}" "DTK UI"',
-        ]
-    )
+    queries.append(f'site:linkedin.com/in "{name}" "Universitas Indonesia"')
+    if prodi.upper().startswith("TB"):
+        queries.append(f'site:linkedin.com/in "{name}" "Bioprocess Engineering"')
+        queries.append(f'site:linkedin.com/in "{name}" "Teknik Bioproses"')
+    else:
+        queries.append(f'site:linkedin.com/in "{name}" "Teknik Kimia"')
+        queries.append(f'site:linkedin.com/in "{name}" "Chemical Engineering"')
+    queries.append(f'site:linkedin.com/in "{name}" "DTK UI"')
     return queries
-
-
-def tokenize_name(name: str) -> list[str]:
-    return [part for part in re.split(r"\s+", name.lower()) if len(part) > 1]
 
 
 def score_candidate(name: str, title: str, snippet: str, known_company: str) -> int:
@@ -470,9 +627,12 @@ def score_candidate(name: str, title: str, snippet: str, known_company: str) -> 
 
     if "linkedin.com/in/" in text:
         score += 10
-    if "universitas indonesia" in text:
+    if "universitas indonesia" in text or "university of indonesia" in text:
         score += 15
-    if "teknik kimia" in text or "chemical engineering" in text:
+    if any(
+        term in text
+        for term in ("teknik kimia", "chemical engineering", "teknik bioproses", "bioprocess engineering")
+    ):
         score += 10
     if known_company and known_company.lower() in text:
         score += 10
@@ -480,10 +640,10 @@ def score_candidate(name: str, title: str, snippet: str, known_company: str) -> 
     return min(score, 100)
 
 
-def find_candidates(name: str, known_company: str) -> list[Candidate]:
+def find_candidates(name: str, known_company: str, prodi: str = "") -> list[Candidate]:
     candidates: dict[str, Candidate] = {}
 
-    for query in build_queries(name, known_company):
+    for query in build_queries(name, known_company, prodi=prodi):
         results = run_search_query(query)
         for result in results:
             url = clean_linkedin_url(result_link(result))
@@ -530,7 +690,7 @@ def lookup_profile_via_search(linkedin_url: str, name: str = "") -> dict[str, An
 
 
 # ---------------------------------------------------------------------------
-# Search Metadata & Snippet Profile Extraction (Zero LinkedIn Automation)
+# Search Metadata & Existing Headline Extraction (Zero LinkedIn Automation)
 # ---------------------------------------------------------------------------
 
 
@@ -539,19 +699,26 @@ def _clean_field(value: str) -> str:
         return ""
     cleaned = re.sub(r"\s+", " ", value).strip(" ·|-–—.,;:")
     cleaned = re.sub(r"\s*(\.\.\.|…)$", "", cleaned).strip(" ·|-–—.,;:")
-    if cleaned in {"--", "-", "N/A", "n/a"}:
+    if cleaned.lower() in PLACEHOLDER_VALUES:
         return ""
     return cleaned
 
 
 def _looks_like_education_only(org: str, role: str = "") -> bool:
-    org_lower = org.lower()
+    org_lower = org.lower().strip()
     role_lower = role.lower()
-    if not any(keyword in org_lower for keyword in EDUCATION_KEYWORDS):
+    is_edu = org_lower in {"ui", "ft ui", "dtk ui"} or any(
+        keyword in org_lower for keyword in EDUCATION_KEYWORDS
+    )
+    if not is_edu:
         return False
     if any(keyword in role_lower for keyword in ACADEMIC_STAFF_KEYWORDS):
         return False
     return True
+
+
+def _is_ex_role(text: str) -> bool:
+    return bool(re.match(r"^\s*ex[\s\-]+", text, flags=re.IGNORECASE))
 
 
 def _extract_metatags(result: dict[str, Any]) -> dict[str, str]:
@@ -570,16 +737,73 @@ def _extract_metatag_description(result: dict[str, Any]) -> str:
 
 
 def _split_role_at_company(text: str) -> tuple[str, str]:
-    """Parses 'Role at Company', 'Role di Company', or 'Role @ Company'."""
+    """Parses 'Role at Company', 'Role di Company', 'Role @ Company', and 'Role @Company'."""
     primary = text.split("|")[0].strip()
+    if _is_ex_role(primary):
+        return "", ""
+    # Support both "Role at/di Company" and "Role @Company" (with or without space after @)
     match = re.match(
-        r"^(?P<role>[^|]{2,90}?)\s+(?:at|di|@)\s+(?P<company>[^|·]{2,90})$",
+        r"^(?P<role>[^|]{2,90}?)\s+(?:(?:at|di)\s+|@\s*)(?P<company>[^|·]{2,90})$",
         primary,
         flags=re.IGNORECASE,
     )
     if not match:
         return "", ""
     return _clean_field(match.group("role")), _clean_field(match.group("company"))
+
+
+def clean_existing_row_fields(row: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Normalizes noisy existing sheet fields ('nan', unparsed '@Company' headlines, company-in-city)."""
+    notes: list[str] = []
+    raw_company = raw_cell(row, COL_COMPANY)
+    company = cell(row, COL_COMPANY)
+    role = cell(row, COL_ROLE)
+    location = cell(row, COL_LOCATION)
+    status = cell(row, COL_STATUS)
+
+    if raw_company.lower() in PLACEHOLDER_VALUES and raw_company != "":
+        notes.append("Cleared literal 'nan' company placeholder")
+
+    # Fix location accidentally set to company name (e.g., "Wuhuan Engineering Co.")
+    loc_norm = location.lower().rstrip(".")
+    if location and company and len(loc_norm) >= 8 and company.lower().startswith(loc_norm):
+        location = ""
+        notes.append("Cleared company name mistakenly placed in Kota/Negara")
+
+    # Parse raw headline dumped into Posisi/Role (e.g., "Innovation Planning @Unilever | Bioprocess...")
+    if role and ("|" in role or " @ " in role or re.search(r"\s@[A-Za-z]", role) or " at " in role.lower()):
+        first_clause = role.split("|")[0].strip()
+        if _is_ex_role(first_clause):
+            notes.append("Headline starts with past experience ('Ex-...'); needs verification")
+        else:
+            parsed_role, parsed_company = _split_role_at_company(first_clause)
+            if parsed_role and parsed_company and not _looks_like_education_only(parsed_company, parsed_role):
+                if parsed_role != role:
+                    role = parsed_role
+                    notes.append("Extracted clean role from headline")
+                if not company:
+                    company = parsed_company
+                    notes.append(f"Extracted company '{parsed_company}' from headline")
+            elif _looks_like_education_only(first_clause, ""):
+                if not company and status == "Kerja":
+                    status = "Belum Diketahui"
+                    notes.append("Reset status from 'Kerja' to 'Belum Diketahui' (education-only headline)")
+
+    # If status was 'Belum Diketahui' but we extracted a valid company + role, promote to Kerja
+    inferred = infer_employment_status(role, company, status)
+    if status in {"", "Belum Diketahui"} and inferred != status and company:
+        status = inferred
+        notes.append(f"Updated status to '{status}'")
+
+    return (
+        {
+            "status": status,
+            "company": company,
+            "role": role,
+            "location": location,
+        },
+        notes,
+    )
 
 
 def _parse_linkedin_title(raw_title: str) -> tuple[str, str, str]:
@@ -613,7 +837,6 @@ def _parse_linkedin_title(raw_title: str) -> tuple[str, str, str]:
         company = _clean_field(raw_company) or sub_company
         return profile_name, role, company
 
-    # Exactly 2 segments: "Name - Headline"
     headline = parts[1]
     role, company = _split_role_at_company(headline)
     if role or company:
@@ -708,7 +931,6 @@ def _parse_rich_extensions(result: dict[str, Any]) -> dict[str, str]:
     """Extracts location/role/company from SerpAPI rich_snippet or Google CSE pagemap hcard/person."""
     extracted = {"company": "", "role": "", "location": ""}
 
-    # 1. Google CSE pagemap person / hcard
     pagemap = result.get("pagemap")
     if isinstance(pagemap, dict):
         for key in ("person", "hcard"):
@@ -725,7 +947,6 @@ def _parse_rich_extensions(result: dict[str, Any]) -> dict[str, str]:
                     str(entry.get("location") or entry.get("adr") or "")
                 )
 
-    # 2. SerpAPI rich_snippet.top.extensions (commonly ["Jakarta, Indonesia", "Role", "Company"])
     rich = result.get("rich_snippet")
     if isinstance(rich, dict):
         top = rich.get("top")
@@ -749,13 +970,16 @@ def _parse_rich_extensions(result: dict[str, Any]) -> dict[str, str]:
 
 
 def infer_employment_status(role: str, company: str, existing_status: str = "") -> str:
+    """Maps extracted role/company to the tracker dropdown: Kerja / S2/S3 / Wirausaha / Gap Year / Belum Diketahui."""
     role_lower = role.lower()
     if any(keyword in role_lower for keyword in GRADUATE_STUDY_KEYWORDS):
-        return "Studi Lanjut"
+        return "S2/S3"
     if company or role:
         if company and _looks_like_education_only(company, role) and not role:
             return existing_status or "Belum Diketahui"
         if role_lower in {"student", "mahasiswa", "undergraduate student"}:
+            return existing_status or "Belum Diketahui"
+        if _looks_like_education_only(role, "") and not company:
             return existing_status or "Belum Diketahui"
         return "Kerja"
     return existing_status or "Belum Diketahui"
@@ -797,7 +1021,6 @@ def extract_profile_from_search_result(result: dict[str, Any]) -> dict[str, str]
         or snippet_parsed["location"]
     )
 
-    # Avoid treating the alumnus's university as their employer when no staff/graduate role is stated.
     if company and _looks_like_education_only(company, role):
         if not any(k in role.lower() for k in GRADUATE_STUDY_KEYWORDS):
             company = ""
@@ -908,7 +1131,7 @@ class LinkedInBrowserSession:
 
 
 # ---------------------------------------------------------------------------
-# Row Pipeline
+# Row Pipeline & Offline Audit Mode
 # ---------------------------------------------------------------------------
 
 
@@ -928,7 +1151,7 @@ def candidates_summary(candidates: list[Candidate]) -> str:
 
 
 def _write_enriched_row(
-    writer: SheetBatchWriter,
+    writer: SheetBatchWriter | CsvBatchWriter,
     row_number: int,
     row: list[str],
     *,
@@ -946,9 +1169,9 @@ def _write_enriched_row(
     company = extracted.get("company") or existing_company
     role = extracted.get("role") or existing_role
     location = extracted.get("location") or existing_location
-    status = infer_employment_status(role, company, existing_status)
+    status = extracted.get("status") or infer_employment_status(role, company, existing_status)
 
-    if extracted.get("company") or extracted.get("role") or extracted.get("location"):
+    if extracted.get("company") or extracted.get("role") or extracted.get("location") or extracted.get("status"):
         writer.queue(
             row_number,
             f"L{row_number}:T{row_number}",
@@ -960,7 +1183,7 @@ def _write_enriched_row(
                 cell(row, 16),
                 cell(row, 17),
                 cell(row, 18),
-                "LinkedIn",
+                cell(row, COL_SOURCE) or "LinkedIn",
                 today,
             ]],
         )
@@ -980,8 +1203,67 @@ def _write_enriched_row(
         )
 
 
+def audit_and_clean_row(
+    writer: SheetBatchWriter | CsvBatchWriter,
+    row_number: int,
+    row: list[str],
+    today: str,
+) -> tuple[str, str]:
+    """Offline quality check + cleanup for an alumni row (zero external network calls)."""
+    name = cell(row, COL_NAME)
+    linkedin_url = clean_linkedin_url(cell(row, COL_LINKEDIN_URL))
+    raw_role = cell(row, COL_ROLE)
+
+    cleaned, fix_notes = clean_existing_row_fields(row)
+    mismatch_reason = detect_url_name_mismatch(name, linkedin_url, raw_role) if linkedin_url else None
+
+    if mismatch_reason:
+        writer.queue(
+            row_number,
+            f"W{row_number}:Z{row_number}",
+            [["URL_MISMATCH", "NEEDS_REVIEW", today, mismatch_reason[:500]]],
+        )
+        return "URL_MISMATCH", mismatch_reason
+
+    if fix_notes:
+        writer.queue(
+            row_number,
+            f"L{row_number}:O{row_number}",
+            [[cleaned["status"], cleaned["company"], cleaned["role"], cleaned["location"]]],
+        )
+        writer.queue(
+            row_number,
+            f"W{row_number}:Z{row_number}",
+            [[
+                "EXISTING_URL" if linkedin_url else "NO_URL",
+                "CLEANED" if cleaned["company"] else "NEEDS_ENRICHMENT",
+                today,
+                "; ".join(fix_notes)[:500],
+            ]],
+        )
+        return "AUTO_CLEANED", "; ".join(fix_notes)
+
+    if not linkedin_url:
+        writer.queue(
+            row_number,
+            f"W{row_number}:Z{row_number}",
+            [["MISSING_URL", "PENDING", today, "Needs LinkedIn URL discovery"]],
+        )
+        return "NEEDS_DISCOVERY", "Missing LinkedIn URL"
+
+    if not cleaned["company"] or not cleaned["role"]:
+        writer.queue(
+            row_number,
+            f"W{row_number}:Z{row_number}",
+            [["EXISTING_URL", "PENDING", today, "Has LinkedIn URL; missing company or role"]],
+        )
+        return "NEEDS_ENRICHMENT", "Has URL, missing company/role"
+
+    return "COMPLETE", ""
+
+
 async def process_row(
-    writer: SheetBatchWriter,
+    writer: SheetBatchWriter | CsvBatchWriter,
     row_number: int,
     row: list[str],
     args: argparse.Namespace,
@@ -990,15 +1272,27 @@ async def process_row(
     browser_session: LinkedInBrowserSession | None = None,
 ) -> str:
     name = cell(row, COL_NAME)
+    prodi = cell(row, COL_PRODI)
     linkedin_url = clean_linkedin_url(cell(row, COL_LINKEDIN_URL))
     known_company = cell(row, COL_COMPANY) or cell(row, COL_INTERNSHIP_COMPANY)
-    today = str(date.today())
+    today = format_sheet_date()
+
+    # Check if an existing URL clearly belongs to a different person before scraping it.
+    if linkedin_url:
+        mismatch = detect_url_name_mismatch(name, linkedin_url, cell(row, COL_ROLE))
+        if mismatch:
+            writer.queue(
+                row_number,
+                f"W{row_number}:Z{row_number}",
+                [["URL_MISMATCH", "SKIPPED", today, mismatch[:500]]],
+            )
+            return "URL_MISMATCH"
 
     matched_candidate: Candidate | None = None
     discovery_meta: tuple[str, int, str] | None = None
 
     if not linkedin_url:
-        candidates = find_candidates(name, known_company)
+        candidates = find_candidates(name, known_company, prodi=prodi)
         if not candidates:
             writer.queue(
                 row_number,
@@ -1132,7 +1426,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default_mode = "search"
 
     parser = argparse.ArgumentParser(
-        description="Sync Google Sheets alumni career data using Search API metadata (with opt-in browser fallback)."
+        description="Sync alumni career data (Google Sheets or local CSV) using Search API metadata and offline quality checks."
+    )
+    parser.add_argument(
+        "--csv",
+        default="",
+        help="Path to a local CSV export of the alumni sheet (bypasses Google Sheets API).",
+    )
+    parser.add_argument(
+        "--output",
+        default="",
+        help="Output CSV path when using --csv (defaults to '<input>_synced.csv').",
+    )
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Offline quality audit & headline/'nan' cleanup with zero Search API or LinkedIn calls.",
     )
     parser.add_argument(
         "--mode",
@@ -1152,7 +1461,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print planned sheet updates without writing to Google Sheets.",
+        help="Print planned updates without writing to Google Sheets or output CSV.",
     )
     parser.add_argument(
         "--force",
@@ -1179,10 +1488,89 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_offline_audit(rows: list[list[str]], writer: SheetBatchWriter | CsvBatchWriter) -> None:
+    today = format_sheet_date()
+    scanned = 0
+    counts: dict[str, int] = {}
+    by_angkatan: dict[str, dict[str, int]] = {}
+    seen_npms: dict[str, int] = {}
+    duplicates: list[tuple[int, str, str]] = []
+    mismatches: list[tuple[int, str, str, str]] = []
+    cleaned_rows: list[tuple[int, str, str]] = []
+
+    for row_number, row in enumerate(rows, start=1):
+        if row_number < FIRST_DATA_ROW or not is_alumni_data_row(row):
+            continue
+        scanned += 1
+        npm = cell(row, COL_NPM)
+        name = cell(row, COL_NAME)
+        angkatan = cell(row, COL_ANGKATAN) or "Unknown"
+
+        if npm in seen_npms:
+            duplicates.append((row_number, npm, name))
+        else:
+            seen_npms[npm] = row_number
+
+        status, detail = audit_and_clean_row(writer, row_number, row, today)
+        counts[status] = counts.get(status, 0) + 1
+        by_angkatan.setdefault(angkatan, {})
+        by_angkatan[angkatan][status] = by_angkatan[angkatan].get(status, 0) + 1
+
+        if status == "URL_MISMATCH":
+            mismatches.append((row_number, name, cell(row, COL_LINKEDIN_URL), detail))
+        elif status == "AUTO_CLEANED":
+            cleaned_rows.append((row_number, name, detail))
+
+    writer.flush()
+
+    print("=== Offline Alumni Sheet Audit Summary ===")
+    print(f"Total alumni rows scanned: {scanned}")
+    for key, val in sorted(counts.items()):
+        print(f"  {key}: {val}")
+
+    print("\nBy Angkatan:")
+    for angkatan, sub in sorted(by_angkatan.items()):
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(sub.items()))
+        print(f"  {angkatan}: {summary}")
+
+    if duplicates:
+        print(f"\nDuplicate NPM rows ({len(duplicates)}):")
+        for rnum, npm, name in duplicates:
+            print(f"  Row {rnum}: NPM={npm} ({name})")
+
+    if mismatches:
+        print(f"\nFlagged URL/Profile Mismatches ({len(mismatches)}):")
+        for rnum, name, url, reason in mismatches:
+            print(f"  Row {rnum}: {name} -> {url} [{reason}]")
+
+    if cleaned_rows:
+        print(f"\nAuto-Cleaned Rows ({len(cleaned_rows)}):")
+        for rnum, name, detail in cleaned_rows:
+            print(f"  Row {rnum}: {name} [{detail}]")
+
+
 async def main(args: argparse.Namespace | None = None) -> None:
     load_dotenv()
     if args is None:
         args = build_arg_parser().parse_args()
+
+    if args.csv:
+        rows = load_csv_rows(args.csv)
+        base, ext = os.path.splitext(args.csv)
+        output_path = args.output or f"{base}_synced{ext or '.csv'}"
+        writer: SheetBatchWriter | CsvBatchWriter = CsvBatchWriter(
+            rows, output_path, dry_run=args.dry_run
+        )
+    else:
+        ws = connect_sheet()
+        rows = with_sheets_retry(ws.get_all_values, description="fetch all worksheet rows")
+        writer = SheetBatchWriter(ws, dry_run=args.dry_run, batch_rows=args.batch_size)
+
+    if args.audit_only:
+        run_offline_audit(rows, writer)
+        if args.csv and not args.dry_run:
+            print(f"\nSaved cleaned CSV to: {writer.output_path}")
+        return
 
     threshold = env_int("MATCH_THRESHOLD", 72)
     stale_after_days = env_int("ONLY_STALE_AFTER_DAYS", 60)
@@ -1201,10 +1589,6 @@ async def main(args: argparse.Namespace | None = None) -> None:
         print(f"Using search provider(s): {', '.join(providers)} | mode={args.mode}")
     else:
         print(f"Running without search provider | mode={args.mode}")
-
-    ws = connect_sheet()
-    rows = with_sheets_retry(ws.get_all_values, description="fetch all worksheet rows")
-    writer = SheetBatchWriter(ws, dry_run=args.dry_run, batch_rows=args.batch_size)
 
     session_file = env_str("LINKEDIN_SESSION_FILE", "session.json")
     headless = env_str("BROWSER_HEADLESS", "false").lower() in {"1", "true", "yes"}
@@ -1264,10 +1648,13 @@ async def main(args: argparse.Namespace | None = None) -> None:
     print(f"Skipped fresh/clean rows: {skipped_clean}")
     print(f"Processed rows: {processed}")
     if not args.dry_run:
-        print(
-            f"Google Sheets batch flushes: {writer.total_flushes} "
-            f"({writer.total_ranges_written} range updates)"
-        )
+        if isinstance(writer, CsvBatchWriter):
+            print(f"Saved updated CSV to: {writer.output_path}")
+        else:
+            print(
+                f"Google Sheets batch flushes: {writer.total_flushes} "
+                f"({writer.total_ranges_written} range updates)"
+            )
     for result, count in sorted(results.items()):
         print(f"{result}: {count}")
 
@@ -1275,4 +1662,16 @@ async def main(args: argparse.Namespace | None = None) -> None:
 if __name__ == "__main__":
     load_dotenv()
     cli_args = build_arg_parser().parse_args()
-    asyncio.run(main(cli_args))
+    if cli_args.audit_only:
+        if cli_args.csv:
+            csv_rows = load_csv_rows(cli_args.csv)
+            base_name, file_ext = os.path.splitext(cli_args.csv)
+            out_path = cli_args.output or f"{base_name}_synced{file_ext or '.csv'}"
+            csv_writer = CsvBatchWriter(csv_rows, out_path, dry_run=cli_args.dry_run)
+            run_offline_audit(csv_rows, csv_writer)
+            if not cli_args.dry_run:
+                print(f"\nSaved cleaned CSV to: {out_path}")
+        else:
+            asyncio.run(main(cli_args))
+    else:
+        asyncio.run(main(cli_args))
