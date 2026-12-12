@@ -54,8 +54,27 @@ Two agents build this in parallel. Each one owns separate files, so their work n
 - Dockerfile that runs `uvicorn alumni_sync.api.app:app`, plus docker-compose with a volume for the cache DB.
 - GitHub Actions running `python -m unittest discover -s tests` and `ruff check`.
 
-### Phase 2 (split TBD)
-- Batch jobs (`POST /v1/jobs`, arq + Redis), webhooks, review queue with feedback stored.
+### Phase 2: batch jobs + review queue
+No Redis: a SQLite job store (`JOBS_DB_PATH`, default `data/jobs.sqlite3`) and a background worker inside
+the API process, so it still runs as one container. Redis/arq can replace `jobs/store.py` + `jobs/worker.py`
+later without touching the routes.
+
+**Claude** (`alumni_sync/jobs/`, `alumni_sync/api/jobs_routes.py`, `tests/test_api_jobs.py`):
+- `jobs/store.py` (jobs, per-record items, reviews, append-only `review_decisions` log),
+  `jobs/pipeline.py` (audit, then match if no URL, then enrich if company/role missing),
+  `jobs/worker.py` (one job at a time, `JOB_CONCURRENCY` records in flight, resumes after restart).
+- `POST /v1/jobs` (JSON, multipart CSV `file`, or raw `text/csv`), `GET /v1/jobs/{id}`,
+  `GET /v1/jobs/{id}/results.csv`, `GET /v1/reviews`, `POST /v1/reviews/{id}` (accept/reject).
+- Jobs and reviews are scoped to the API key that created them (stored as a SHA-256 prefix, never the key).
+
+**Gemini** (after its four review fixes):
+- Webhook delivery in its own module (e.g. `alumni_sync/webhooks.py`): signed POST with retries.
+  Plug-in point: `create_app(job_hooks=[hook])`, where `async def hook(job: jobs.store.Job)` runs when a job
+  finishes (completed or failed). `job.webhook_url` is the URL the client sent with `POST /v1/jobs`.
+  A hook that raises is logged and never fails the job.
+- Per-key rate limiting as a standalone FastAPI dependency. Plug-in point: `create_app(rate_limiter=dep)`;
+  it runs after API key auth on every protected route.
+- README API section and docker-compose updates (mount a volume at `data/` for the job DB).
 
 ## Handoff rules
 - Gemini opens PRs into `claude/trusting-davinci-taz361`; it does not push there directly.

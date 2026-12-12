@@ -10,16 +10,20 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 
+from ..config import env_int
 from ..core.audit import audit_record
 from ..core.extract import extract_profile_fields
 from ..core.matching import DEFAULT_INSTITUTION, alookup_profile, amatch_record
 from ..core.models import AlumniRecord, Candidate, InstitutionProfile, ProfileFields
 from ..core.text import clean_linkedin_url, detect_url_name_mismatch, normalize_value
+from ..jobs.store import JobStore
+from ..jobs.worker import JobHook, JobWorker
 from . import schemas as s
 from .auth import require_api_key
+from .jobs_routes import build_router as build_jobs_router
 from .search_backend import build_default_search_client
 
-API_VERSION = "0.1.0"
+API_VERSION = "0.2.0"
 
 
 def _candidate_out(c: Candidate) -> s.CandidateOut:
@@ -40,19 +44,59 @@ def _fields_out(f: ProfileFields) -> s.ProfileFieldsOut:
 def create_app(
     search_client: Any | None = None,
     institution: InstitutionProfile = DEFAULT_INSTITUTION,
+    *,
+    job_store: JobStore | None = None,
+    job_hooks: list[JobHook] | None = None,
+    rate_limiter: Any | None = None,
+    run_worker: bool = True,
 ) -> FastAPI:
     """`search_client` must provide `async search(query, *, num=5)` and `configured_providers()`.
 
     If it also has `async aclose()`, that is awaited on shutdown.
+
+    Plug-in points:
+    - `job_hooks`: async callables awaited with each finished `Job` (webhook delivery goes here).
+      More can be appended later via `app.state.job_worker.hooks`.
+    - `rate_limiter`: a FastAPI dependency added to every protected route, after API key auth.
+    - `job_store`: defaults to SQLite at JOBS_DB_PATH (data/jobs.sqlite3).
     """
+
+    def resolve_store(app: FastAPI) -> JobStore:
+        if app.state.job_store is None:
+            app.state.job_store = JobStore.from_env()
+            app.state.owns_job_store = True
+        return app.state.job_store
+
+    def resolve_search(app: FastAPI) -> Any:
+        client = app.state.search_client
+        if client is None:
+            client = app.state.search_client = build_default_search_client()
+        return client
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        yield
-        client = app.state.search_client
-        aclose = getattr(client, "aclose", None)
-        if aclose is not None:
-            await aclose()
+        worker = None
+        if run_worker:
+            worker = JobWorker(
+                resolve_store(app),
+                lambda: resolve_search(app),
+                app.state.institution,
+                concurrency=env_int("JOB_CONCURRENCY", 2),
+                hooks=job_hooks,
+            )
+            app.state.job_worker = worker
+            worker.start()
+        try:
+            yield
+        finally:
+            if worker is not None:
+                await worker.stop()
+            if app.state.owns_job_store and app.state.job_store is not None:
+                app.state.job_store.close()
+            client = app.state.search_client
+            aclose = getattr(client, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     app = FastAPI(
         lifespan=lifespan,
@@ -63,11 +107,16 @@ def create_app(
     )
     app.state.search_client = search_client
     app.state.institution = institution
+    app.state.job_store = job_store
+    app.state.owns_job_store = False
+    app.state.job_worker = None
+
+    protected = [Depends(require_api_key)]
+    if rate_limiter is not None:
+        protected.append(Depends(rate_limiter))
 
     def get_search(request: Request) -> Any:
-        client = request.app.state.search_client
-        if client is None:
-            client = request.app.state.search_client = build_default_search_client()
+        client = resolve_search(request.app)
         if not client.configured_providers():
             raise HTTPException(503, "No search provider is configured on this server.")
         return client
@@ -84,7 +133,7 @@ def create_app(
     def healthz() -> dict[str, str]:
         return {"status": "ok", "version": API_VERSION}
 
-    @app.post("/v1/audit", response_model=s.AuditResponse, tags=["audit"], dependencies=[Depends(require_api_key)])
+    @app.post("/v1/audit", response_model=s.AuditResponse, tags=["audit"], dependencies=protected)
     def audit(body: s.AuditRequest) -> s.AuditResponse:
         """Offline checks and cleanup. Makes no search calls, so it costs nothing to run."""
         results: list[s.AuditItem] = []
@@ -113,7 +162,7 @@ def create_app(
             results=results,
         )
 
-    @app.post("/v1/match", response_model=s.MatchResponse, tags=["match"], dependencies=[Depends(require_api_key)])
+    @app.post("/v1/match", response_model=s.MatchResponse, tags=["match"], dependencies=protected)
     async def match(body: s.MatchRequest, request: Request) -> s.MatchResponse:
         """Find the alumnus's LinkedIn profile via search. Uses up to ~5 search queries."""
         client = get_search(request)
@@ -132,7 +181,7 @@ def create_app(
             fields=fields,
         )
 
-    @app.post("/v1/enrich", response_model=s.EnrichResponse, tags=["enrich"], dependencies=[Depends(require_api_key)])
+    @app.post("/v1/enrich", response_model=s.EnrichResponse, tags=["enrich"], dependencies=protected)
     async def enrich(body: s.EnrichRequest, request: Request) -> s.EnrichResponse:
         """Current role/company/location for a known profile URL, from indexed search metadata."""
         url = clean_linkedin_url(body.linkedin_url)
@@ -158,6 +207,30 @@ def create_app(
             note="" if has_job else "Search metadata lacked role/company.",
         )
 
+    def notify_worker(request: Request) -> None:
+        worker = request.app.state.job_worker
+        if worker is not None:
+            worker.notify()
+
+    app.include_router(
+        build_jobs_router(lambda r: resolve_store(r.app), get_search, notify_worker, protected)
+    )
+
+    # POST /v1/jobs reads its body by hand (JSON or CSV), so publish its JSON schema explicitly.
+    base_openapi = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            schema = base_openapi()
+            body = s.JobCreateRequest.model_json_schema(ref_template="#/components/schemas/{model}")
+            components = schema.setdefault("components", {}).setdefault("schemas", {})
+            for name, sub in body.pop("$defs", {}).items():
+                components.setdefault(name, sub)
+            components["JobCreateRequest"] = body
+            app.openapi_schema = schema
+        return app.openapi_schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
     return app
 
 
