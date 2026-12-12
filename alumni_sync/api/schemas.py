@@ -117,3 +117,72 @@ class EnrichResponse(BaseModel):
     status: Literal["OK", "PARTIAL", "NOT_INDEXED", "URL_MISMATCH"]
     fields: ProfileFieldsOut | None
     note: str = ""
+
+
+# --- batch jobs ------------------------------------------------------------
+
+class JobOptions(BaseModel):
+    threshold: int = Field(default=72, ge=0, le=100, description="Match score needed to auto-accept a profile.")
+    refresh: bool = Field(default=False, description="Re-enrich records that already have URL, company and role.")
+    institution: InstitutionIn | None = None
+
+
+class JobCreateRequest(BaseModel):
+    records: list[AlumniIn] = Field(min_length=1, max_length=5000)
+    options: JobOptions = Field(default_factory=JobOptions)
+    webhook_url: str = Field(
+        default="",
+        max_length=500,
+        description="Stored with the job and notified when it finishes, once webhook delivery is enabled.",
+    )
+
+
+class JobOut(BaseModel):
+    id: str
+    status: Literal["queued", "running", "completed", "failed"]
+    total: int
+    processed: int
+    counts: dict[str, int] = Field(description="Records per item status, e.g. ENRICHED, NEEDS_REVIEW, PENDING.")
+    options: dict
+    webhook_url: str
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+    error: str
+    results_url: str
+
+
+# --- review queue ----------------------------------------------------------
+
+ReviewStatusFilter = Literal["pending", "accepted", "rejected", "all"]
+
+
+class ReviewDecisionIn(BaseModel):
+    decision: Literal["accept", "reject"]
+    url: str = Field(default="", max_length=500, description="Candidate to accept; defaults to the top-scored one.")
+    note: str = Field(default="", max_length=1000)
+
+
+class ReviewDecisionOut(BaseModel):
+    decision: str
+    chosen_url: str
+    note: str
+    decided_at: str
+
+
+class ReviewOut(BaseModel):
+    id: str
+    job_id: str
+    index: int
+    status: Literal["pending", "accepted", "rejected"]
+    threshold: int
+    record: dict
+    candidates: list[CandidateOut]
+    created_at: str
+    decided_at: str | None
+    decision: ReviewDecisionOut | None
+
+
+class ReviewList(BaseModel):
+    total: int
+    items: list[ReviewOut]
