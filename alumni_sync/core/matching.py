@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 
 from .extract import _extract_metatag_description, result_link, result_snippet, result_title
 from .models import AlumniRecord, Candidate, InstitutionProfile, MatchResult
-from .text import clean_linkedin_url, tokenize_name
+from .text import clean_linkedin_url, linkedin_slug, tokenize_name
 
 SearchFn = Callable[[str], list[dict[str, Any]]]
 AsyncSearchFn = Callable[[str], Awaitable[list[dict[str, Any]]]]
@@ -171,3 +171,25 @@ async def amatch_record(
         record.name, known_company, record.program, search=search, institution=institution
     )
     return classify_match(candidates, threshold)
+
+
+async def alookup_profile(
+    linkedin_url: str,
+    name: str = "",
+    *,
+    search: AsyncSearchFn,
+) -> dict[str, Any] | None:
+    """Finds the indexed search result for a known profile URL, without visiting LinkedIn."""
+    slug = linkedin_slug(linkedin_url)
+    if not slug:
+        return None
+    queries = [f"site:linkedin.com/in/{slug}"]
+    queries.append(f'site:linkedin.com/in "{slug}" "{name}"' if name else f'site:linkedin.com/in "{slug}"')
+
+    target_url = clean_linkedin_url(linkedin_url).lower()
+    for query in queries:
+        for result in await search(query):
+            candidate_url = clean_linkedin_url(result_link(result)).lower()
+            if candidate_url == target_url or f"/in/{slug.lower()}/" in candidate_url:
+                return result
+    return None

@@ -36,12 +36,16 @@ Two agents build this in parallel. Each one owns separate files, so their work n
 ### Phase 1A: search layer (Gemini, can start now)
 - Async `httpx` providers that implement `SearchProvider`: `serpapi.py`, `google_cse.py`, `brave.py`.
   Bing is retired; do not port it.
-- `client.py`: `DefaultSearchClient` implementing `SearchClient`. It tries configured providers in order and retries 429/5xx with exponential backoff and jitter.
+- `client.py`: `DefaultSearchClient` implementing `SearchClient`, with a `from_env()` classmethod that builds the configured providers + cache (the API calls it automatically when the module exists). It tries configured providers in order and retries 429/5xx with exponential backoff and jitter.
 - `cache.py`: a SQLite TTL cache keyed by `(provider, query, num)`. Default TTL 30 days, set through `SEARCH_CACHE_TTL_DAYS`.
 - Normalize results exactly as `search/base.py` describes. Keep `pagemap` and `rich_snippet` unchanged.
 - Tests use mocked HTTP only; no real API calls in CI.
 
-### Phase 1B: API (Claude)
+### Phase 1B: API (Claude) — DONE
+- Run: `pip install -r requirements-api.txt` then `API_KEYS=dev uvicorn alumni_sync.api.app:app --reload`; docs at `/docs`.
+- Until `alumni_sync.search.client` exists, the API uses `api/search_backend.py:LegacySearchClient`
+  (wraps the CLI's sync providers in a thread). Claude removes it after merging Phase 1A.
+- Tests: `tests/test_api.py` (fake search client, no network).
 - `POST /v1/audit`, `POST /v1/match`, `POST /v1/enrich`, `GET /healthz`.
 - API key auth through the `X-API-Key` header, read from the `API_KEYS` environment variable.
 - Wire the API to `SearchClient` through dependency injection; tests use a fake client.
