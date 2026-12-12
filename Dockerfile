@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    SEARCH_CACHE_PATH=/data/search.sqlite
+    SEARCH_CACHE_PATH=/data/search.sqlite \
+    JOBS_DB_PATH=/app/data/jobs.sqlite3
 
 WORKDIR /app
 
@@ -13,7 +14,7 @@ COPY alumni_sync ./alumni_sync
 COPY sync_alumni_linkedin.py ./
 
 RUN useradd --create-home --shell /bin/bash appuser \
-    && mkdir -p /data \
+    && mkdir -p /data /app/data \
     && chown -R appuser:appuser /data /app
 
 USER appuser

@@ -9,9 +9,14 @@ services:
     environment:
       SEARCH_CACHE_PATH: /data/search.sqlite
       SEARCH_CACHE_TTL_DAYS: ${SEARCH_CACHE_TTL_DAYS:-30}
+      SEARCH_CACHE_NEGATIVE_TTL_DAYS: ${SEARCH_CACHE_NEGATIVE_TTL_DAYS:-3}
+      JOBS_DB_PATH: /app/data/jobs.sqlite3
+      JOB_CONCURRENCY: ${JOB_CONCURRENCY:-2}
     volumes:
       - search_cache:/data
+      - jobs_data:/app/data
     restart: unless-stopped
 
 volumes:
   search_cache:
+  jobs_data:
