@@ -11,6 +11,7 @@ from alumni_sync.api.search_backend import build_default_search_client
 from alumni_sync.search.base import SearchResult
 from alumni_sync.search.cache import SearchCache
 from alumni_sync.search.client import DefaultSearchClient
+from alumni_sync.search.google_cse import GoogleCSEProvider
 from alumni_sync.search.serpapi import SerpApiProvider
 
 
@@ -219,8 +220,92 @@ class DefaultSearchClientTests(unittest.TestCase):
             ),
         ):
             client = build_default_search_client()
-            self.assertIsInstance(client, DefaultSearchClient)
-            self.assertEqual(client.configured_providers(), ["brave"])
+            try:
+                self.assertIsInstance(client, DefaultSearchClient)
+                self.assertEqual(client.configured_providers(), ["brave"])
+            finally:
+                asyncio.run(client.aclose())
+
+    def test_redacts_api_keys_and_omits_query_in_logs_and_errors(self) -> None:
+        serp_secret = "super-secret-serp-key"
+        google_secret = "super-secret-google-key"
+        alumni_query = "Budi Santoso Universitas Indonesia"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "serpapi.com":
+                return httpx.Response(500, text="upstream down")
+            return httpx.Response(400, text="bad request")
+
+        async def run() -> None:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+                serp = SerpApiProvider(
+                    api_key=serp_secret,
+                    client=http_client,
+                    max_retries=0,
+                    base_delay=0,
+                    sleep=_no_sleep,
+                )
+                google = GoogleCSEProvider(
+                    api_key=google_secret,
+                    cx="cx-123",
+                    client=http_client,
+                    max_retries=0,
+                    base_delay=0,
+                    sleep=_no_sleep,
+                )
+                client = DefaultSearchClient(
+                    providers=[serp, google],
+                    max_retries=0,
+                    base_delay=0,
+                    sleep=_no_sleep,
+                )
+                with (
+                    self.assertLogs("alumni_sync.search.client", level="WARNING") as log_ctx,
+                    self.assertRaises(httpx.HTTPStatusError) as exc_ctx,
+                ):
+                    await client.search(alumni_query)
+
+                raised = exc_ctx.exception
+                log_output = "\n".join(log_ctx.output)
+
+                self.assertNotIn(serp_secret, log_output)
+                self.assertNotIn(google_secret, log_output)
+                self.assertNotIn("Budi Santoso", log_output)
+                self.assertIn("serpapi", log_output)
+                self.assertIn("google_cse", log_output)
+                self.assertIn("HTTPStatusError", log_output)
+                self.assertIn("status=500", log_output)
+                self.assertIn("status=400", log_output)
+
+                self.assertNotIn(google_secret, str(raised))
+                self.assertNotIn(google_secret, repr(raised))
+                self.assertNotIn(google_secret, str(raised.request.url))
+                self.assertIn("REDACTED", str(raised))
+
+        asyncio.run(run())
+
+    def test_from_env_shares_single_http_client_and_aclose(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.dict(
+                os.environ,
+                {"SEARCH_CACHE_PATH": str(Path(tmpdir) / "shared.sqlite")},
+                clear=False,
+            ),
+        ):
+            client = DefaultSearchClient.from_env()
+            shared_http = client._http_client
+            self.assertIsInstance(shared_http, httpx.AsyncClient)
+            self.assertFalse(shared_http.is_closed)
+            for provider in client.providers:
+                self.assertIs(provider._client, shared_http)  # type: ignore[attr-defined]
+
+            asyncio.run(client.aclose())
+            self.assertTrue(shared_http.is_closed)
+            self.assertIsNone(client._http_client)
+
+            # Idempotent second close
+            asyncio.run(client.aclose())
 
 
 if __name__ == "__main__":

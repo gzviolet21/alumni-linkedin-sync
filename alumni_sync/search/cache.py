@@ -16,6 +16,7 @@ from .base import SearchResult
 
 DEFAULT_CACHE_PATH = ".cache/search.sqlite"
 DEFAULT_TTL_DAYS = 30.0
+DEFAULT_NEGATIVE_TTL_DAYS = 3.0
 SECONDS_PER_DAY = 86400.0
 
 _CREATE_TABLE_SQL = """
@@ -38,6 +39,7 @@ class SearchCache:
         self,
         db_path: str | Path | None = None,
         ttl_days: float | None = None,
+        negative_ttl_days: float | None = None,
         *,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -51,9 +53,16 @@ class SearchCache:
             if ttl_days is not None
             else env_float("SEARCH_CACHE_TTL_DAYS", DEFAULT_TTL_DAYS)
         )
+        resolved_negative_ttl = (
+            float(negative_ttl_days)
+            if negative_ttl_days is not None
+            else env_float("SEARCH_CACHE_NEGATIVE_TTL_DAYS", DEFAULT_NEGATIVE_TTL_DAYS)
+        )
         self.db_path = resolved_path
         self.ttl_days = max(0.0, resolved_ttl)
+        self.negative_ttl_days = max(0.0, resolved_negative_ttl)
         self._ttl_seconds = self.ttl_days * SECONDS_PER_DAY
+        self._negative_ttl_seconds = self.negative_ttl_days * SECONDS_PER_DAY
         self._clock = clock
         self._lock = threading.Lock()
         self._memory_conn: sqlite3.Connection | None = None
@@ -65,6 +74,9 @@ class SearchCache:
         return cls(
             db_path=env_str("SEARCH_CACHE_PATH", DEFAULT_CACHE_PATH),
             ttl_days=env_float("SEARCH_CACHE_TTL_DAYS", DEFAULT_TTL_DAYS),
+            negative_ttl_days=env_float(
+                "SEARCH_CACHE_NEGATIVE_TTL_DAYS", DEFAULT_NEGATIVE_TTL_DAYS
+            ),
         )
 
     def _is_memory(self) -> bool:
@@ -94,7 +106,9 @@ class SearchCache:
                 return fn(conn)
 
     def _get_sync(self, provider: str, query: str, num: int) -> list[SearchResult] | None:
-        if self._ttl_seconds <= 0:
+        if self._ttl_seconds <= 0 and self._negative_ttl_seconds <= 0:
+            return None
+        if not self._is_memory() and not Path(self.db_path).exists():
             return None
         now = self._clock()
 
@@ -122,10 +136,11 @@ class SearchCache:
     def _set_sync(
         self, provider: str, query: str, num: int, results: list[SearchResult]
     ) -> None:
-        if self._ttl_seconds <= 0:
+        ttl_seconds = self._ttl_seconds if results else self._negative_ttl_seconds
+        if ttl_seconds <= 0:
             return
         now = self._clock()
-        expires_at = now + self._ttl_seconds
+        expires_at = now + ttl_seconds
         payload = json.dumps(results)
 
         def _op(conn: sqlite3.Connection) -> None:
@@ -140,6 +155,8 @@ class SearchCache:
         self._run_db(_op)
 
     def _purge_expired_sync(self) -> int:
+        if not self._is_memory() and not Path(self.db_path).exists():
+            return 0
         now = self._clock()
 
         def _op(conn: sqlite3.Connection) -> int:
@@ -153,6 +170,9 @@ class SearchCache:
         return self._run_db(_op)  # type: ignore[return-value]
 
     def _clear_sync(self) -> None:
+        if not self._is_memory() and not Path(self.db_path).exists():
+            return
+
         def _op(conn: sqlite3.Connection) -> None:
             conn.execute("DELETE FROM search_cache")
             conn.commit()

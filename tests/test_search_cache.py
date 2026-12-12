@@ -67,22 +67,62 @@ class SearchCacheTests(unittest.TestCase):
     def test_zero_ttl_disables_caching(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "cache.sqlite"
-            cache = SearchCache(db_path=db_path, ttl_days=0)
+            cache = SearchCache(db_path=db_path, ttl_days=0, negative_ttl_days=0)
             asyncio.run(cache.set("serpapi", "q", 5, [{"link": "u", "title": "t", "snippet": "", "provider": "serpapi"}]))
+            asyncio.run(cache.set("serpapi", "empty", 5, []))
             self.assertIsNone(asyncio.run(cache.get("serpapi", "q", 5)))
+            self.assertIsNone(asyncio.run(cache.get("serpapi", "empty", 5)))
             self.assertFalse(db_path.exists())
+
+    def test_negative_ttl_expires_empty_results_earlier_than_hits(self) -> None:
+        clock = FakeClock()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = SearchCache(
+                db_path=Path(tmpdir) / "cache.sqlite",
+                ttl_days=30,
+                negative_ttl_days=3,
+                clock=clock,
+            )
+            hit = [{"link": "https://linkedin.com/in/budi", "title": "Budi", "snippet": "", "provider": "serpapi"}]
+            asyncio.run(cache.set("serpapi", "hit-query", 5, hit))
+            asyncio.run(cache.set("serpapi", "miss-query", 5, []))
+
+            clock.advance(3 * 86400)  # +3 days: negative cache expired, positive cache still valid
+            self.assertIsNone(asyncio.run(cache.get("serpapi", "miss-query", 5)))
+            self.assertEqual(asyncio.run(cache.get("serpapi", "hit-query", 5)), hit)
+
+            clock.advance(27 * 86400)  # +30 days total: positive cache expired
+            self.assertIsNone(asyncio.run(cache.get("serpapi", "hit-query", 5)))
+
+    def test_zero_negative_ttl_skips_empty_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = SearchCache(
+                db_path=Path(tmpdir) / "cache.sqlite",
+                ttl_days=30,
+                negative_ttl_days=0,
+            )
+            hit = [{"link": "https://linkedin.com/in/budi", "title": "Budi", "snippet": "", "provider": "serpapi"}]
+            asyncio.run(cache.set("serpapi", "hit", 5, hit))
+            asyncio.run(cache.set("serpapi", "miss", 5, []))
+            self.assertEqual(asyncio.run(cache.get("serpapi", "hit", 5)), hit)
+            self.assertIsNone(asyncio.run(cache.get("serpapi", "miss", 5)))
 
     def test_from_env_reads_path_and_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             custom_path = str(Path(tmpdir) / "env.sqlite")
             with patch.dict(
                 os.environ,
-                {"SEARCH_CACHE_PATH": custom_path, "SEARCH_CACHE_TTL_DAYS": "7.5"},
+                {
+                    "SEARCH_CACHE_PATH": custom_path,
+                    "SEARCH_CACHE_TTL_DAYS": "7.5",
+                    "SEARCH_CACHE_NEGATIVE_TTL_DAYS": "1.5",
+                },
                 clear=False,
             ):
                 cache = SearchCache.from_env()
                 self.assertEqual(cache.db_path, custom_path)
                 self.assertEqual(cache.ttl_days, 7.5)
+                self.assertEqual(cache.negative_ttl_days, 1.5)
 
     def test_concurrent_access_and_clear(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

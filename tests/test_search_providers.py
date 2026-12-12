@@ -281,6 +281,38 @@ class BraveSearchProviderTests(unittest.TestCase):
         self.assertEqual(results[0]["provider"], "brave")
         self.assertEqual(results[1]["snippet"], "Fallback snippet")
 
+    def test_strips_html_tags_and_unescapes_entities(self) -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "web": {
+                        "results": [
+                            {
+                                "url": "https://www.linkedin.com/in/budi/",
+                                "title": "<strong>Budi</strong> &amp; Santoso | LinkedIn",
+                                "description": (
+                                    "<em>Process Engineer</em> at R&amp;D &lt;Jakarta&gt; "
+                                    "&quot;Pertamina&quot;"
+                                ),
+                            }
+                        ]
+                    }
+                },
+            )
+
+        async def run() -> list[dict]:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                p = BraveSearchProvider(api_key="bk", client=client, base_delay=0, sleep=_no_sleep)
+                return await p.search("Budi")
+
+        results = asyncio.run(run())
+        self.assertEqual(results[0]["title"], "Budi & Santoso | LinkedIn")
+        self.assertEqual(
+            results[0]["snippet"],
+            'Process Engineer at R&D <Jakarta> "Pertamina"',
+        )
+
     def test_retries_transport_error_and_502(self) -> None:
         calls = 0
 

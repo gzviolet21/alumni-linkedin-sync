@@ -1,9 +1,11 @@
-"""Shared async HTTP retry and result-normalization helpers for search providers."""
+"""Shared async HTTP retry, redaction, and result-normalization helpers."""
 
 from __future__ import annotations
 
 import asyncio
+import html
 import random
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -13,6 +15,9 @@ from .base import SearchResult
 
 SleepFn = Callable[[float], Awaitable[None]]
 RETRYABLE_EXHAUSTED_ATTR = "_search_retries_exhausted"
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SECRET_PARAM_RE = re.compile(r"([?&](?:api_key|key)=)([^&\s'\"<>]+)", re.IGNORECASE)
 
 
 def is_retryable_status(status_code: int) -> bool:
@@ -37,14 +42,74 @@ def retries_exhausted(exc: BaseException) -> bool:
     return bool(getattr(exc, RETRYABLE_EXHAUSTED_ATTR, False))
 
 
+def redact_secrets(text: str) -> str:
+    """Mask api_key= and key= query parameter values in URLs or error text."""
+    return _SECRET_PARAM_RE.sub(r"\1REDACTED", text)
+
+
+def redact_url(url: httpx.URL) -> httpx.URL:
+    """Return a copy of url with api_key/key query parameters masked."""
+    sanitized = url
+    for param_name in list(url.params.keys()):
+        if param_name.lower() in {"api_key", "key"}:
+            sanitized = sanitized.copy_set_param(param_name, "REDACTED")
+    return sanitized
+
+
+def redact_exception(exc: Exception) -> Exception:
+    """Return an exception whose message and request URL have api_key/key redacted."""
+    exhausted = retries_exhausted(exc)
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        sanitized_req = httpx.Request(exc.request.method, redact_url(exc.request.url))
+        sanitized_resp = httpx.Response(exc.response.status_code, request=sanitized_req)
+        redacted = httpx.HTTPStatusError(
+            redact_secrets(str(exc)),
+            request=sanitized_req,
+            response=sanitized_resp,
+        )
+        if exhausted:
+            mark_retries_exhausted(redacted)
+        return redacted
+
+    if isinstance(exc, httpx.TransportError):
+        try:
+            req = exc.request
+        except RuntimeError:
+            req = None
+        sanitized_req = httpx.Request(req.method, redact_url(req.url)) if req is not None else None
+        try:
+            redacted_transport = type(exc)(redact_secrets(str(exc)), request=sanitized_req)
+        except TypeError:
+            if exc.args:
+                exc.args = tuple(
+                    redact_secrets(arg) if isinstance(arg, str) else arg for arg in exc.args
+                )
+            return exc
+        if exhausted:
+            mark_retries_exhausted(redacted_transport)
+        return redacted_transport
+
+    if exc.args:
+        exc.args = tuple(
+            redact_secrets(arg) if isinstance(arg, str) else arg for arg in exc.args
+        )
+    return exc
+
+
 def raise_for_status_or_mark(response: httpx.Response) -> None:
-    """Call response.raise_for_status(), preserving any retry-exhausted marker."""
+    """Call response.raise_for_status(), redacting secrets and preserving retry markers."""
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
         if getattr(response, RETRYABLE_EXHAUSTED_ATTR, False):
             mark_retries_exhausted(exc)
-        raise
+        raise redact_exception(exc) from None
+
+
+def _clean_html(text: str) -> str:
+    """Strip HTML tags and unescape HTML entities."""
+    return html.unescape(_HTML_TAG_RE.sub("", text))
 
 
 def normalize_search_result(
@@ -74,8 +139,8 @@ def normalize_search_result(
 
     normalized: SearchResult = {
         "link": link,
-        "title": str(item.get("title") or ""),
-        "snippet": snippet,
+        "title": _clean_html(str(item.get("title") or "")),
+        "snippet": _clean_html(snippet),
         "provider": provider,
     }
     for passthrough_key in ("pagemap", "rich_snippet"):
@@ -105,7 +170,7 @@ async def get_with_retry(
             except httpx.TransportError as exc:
                 if attempt >= max_retries:
                     mark_retries_exhausted(exc)
-                    raise
+                    raise redact_exception(exc) from None
                 await sleep(compute_backoff(attempt, base_delay=base_delay))
                 attempt += 1
                 continue

@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from typing import Self
 
 import httpx
 
-from ._http import SleepFn, compute_backoff, is_retryable_status, retries_exhausted
+from ._http import (
+    SleepFn,
+    compute_backoff,
+    is_retryable_status,
+    redact_exception,
+    retries_exhausted,
+)
 from .base import SearchProvider, SearchResult
 from .brave import BraveSearchProvider
 from .cache import SearchCache
@@ -34,6 +41,7 @@ class DefaultSearchClient:
         providers: Sequence[SearchProvider] | None = None,
         cache: SearchCache | None = None,
         *,
+        http_client: httpx.AsyncClient | None = None,
         max_retries: int = 3,
         base_delay: float = 1.0,
         sleep: SleepFn = asyncio.sleep,
@@ -42,27 +50,44 @@ class DefaultSearchClient:
             list(providers)
             if providers is not None
             else [
-                SerpApiProvider(),
-                GoogleCSEProvider(),
-                BraveSearchProvider(),
+                SerpApiProvider(client=http_client),
+                GoogleCSEProvider(client=http_client),
+                BraveSearchProvider(client=http_client),
             ]
         )
         self.cache = cache
+        self._http_client = http_client
         self.max_retries = max_retries
         self.base_delay = base_delay
         self._sleep = sleep
 
     @classmethod
     def from_env(cls) -> DefaultSearchClient:
-        """Construct the default provider chain and SQLite cache from env vars."""
+        """Construct the default provider chain, shared HTTP client, and SQLite cache."""
+        http_client = httpx.AsyncClient(timeout=30.0)
         return cls(
             providers=[
-                SerpApiProvider(),
-                GoogleCSEProvider(),
-                BraveSearchProvider(),
+                SerpApiProvider(client=http_client),
+                GoogleCSEProvider(client=http_client),
+                BraveSearchProvider(client=http_client),
             ],
             cache=SearchCache.from_env(),
+            http_client=http_client,
         )
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client and cache resources."""
+        if self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
+        if self.cache is not None:
+            self.cache.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     def configured_providers(self) -> list[str]:
         """Return names of configured providers in fallback order."""
@@ -105,13 +130,19 @@ class DefaultSearchClient:
             try:
                 results = await self._call_with_retry(provider, query, num=num)
             except Exception as exc:  # noqa: BLE001 - fall back to next configured provider
-                logger.warning(
-                    "Search provider '%s' failed for query %r: %s",
-                    provider.name,
-                    query,
-                    exc,
+                safe_exc = redact_exception(exc)
+                status_code = (
+                    safe_exc.response.status_code
+                    if isinstance(safe_exc, httpx.HTTPStatusError)
+                    else None
                 )
-                last_error = exc
+                logger.warning(
+                    "Search provider '%s' failed (%s, status=%s)",
+                    provider.name,
+                    type(safe_exc).__name__,
+                    status_code,
+                )
+                last_error = safe_exc
                 continue
 
             had_success = True
@@ -121,5 +152,5 @@ class DefaultSearchClient:
                 return results
 
         if not had_success and last_error is not None:
-            raise last_error
+            raise last_error from None
         return []
