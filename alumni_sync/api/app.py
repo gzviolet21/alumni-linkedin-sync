@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from dotenv import load_dotenv
@@ -39,8 +41,21 @@ def create_app(
     search_client: Any | None = None,
     institution: InstitutionProfile = DEFAULT_INSTITUTION,
 ) -> FastAPI:
-    """`search_client` must provide `async search(query, *, num=5)` and `configured_providers()`."""
+    """`search_client` must provide `async search(query, *, num=5)` and `configured_providers()`.
+
+    If it also has `async aclose()`, that is awaited on shutdown.
+    """
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+        client = app.state.search_client
+        aclose = getattr(client, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
     app = FastAPI(
+        lifespan=lifespan,
         title="Alumni Career Sync API",
         version=API_VERSION,
         description="Match alumni to public LinkedIn profiles and extract career fields from search metadata. "

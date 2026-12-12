@@ -145,5 +145,22 @@ class EnrichEndpointTests(unittest.TestCase):
         self.assertEqual(r.status_code, 422)
 
 
+class LifespanTests(unittest.TestCase):
+    def test_aclose_called_on_shutdown(self):
+        closed = []
+
+        class Closable(FakeSearch):
+            async def aclose(self):
+                closed.append(True)
+
+        with TestClient(create_app(search_client=Closable())) as c:
+            c.get("/healthz")
+        self.assertEqual(closed, [True])
+
+    def test_client_without_aclose_is_fine(self):
+        with TestClient(create_app(search_client=FakeSearch())) as c:
+            self.assertEqual(c.get("/healthz").status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()
