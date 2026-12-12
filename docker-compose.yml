@@ -1,0 +1,17 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SEARCH_CACHE_PATH: /data/search.sqlite
+      SEARCH_CACHE_TTL_DAYS: ${SEARCH_CACHE_TTL_DAYS:-30}
+    volumes:
+      - search_cache:/data
+    restart: unless-stopped
+
+volumes:
+  search_cache:
