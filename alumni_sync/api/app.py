@@ -18,6 +18,8 @@ from ..core.models import AlumniRecord, Candidate, InstitutionProfile, ProfileFi
 from ..core.text import clean_linkedin_url, detect_url_name_mismatch, normalize_value
 from ..jobs.store import JobStore
 from ..jobs.worker import JobHook, JobWorker
+from ..rate_limit import build_rate_limiter
+from ..webhooks import build_webhook_hook
 from . import schemas as s
 from .auth import require_api_key
 from .jobs_routes import build_router as build_jobs_router
@@ -235,4 +237,7 @@ def create_app(
 
 
 load_dotenv()
-app = create_app()
+app = create_app(
+    job_hooks=[build_webhook_hook()],
+    rate_limiter=build_rate_limiter(),
+)
