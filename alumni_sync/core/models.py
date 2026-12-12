@@ -18,7 +18,9 @@ class InstitutionProfile:
     """Replaces the hard-coded UI / TK / TB assumptions."""
 
     name: str  # e.g. "Universitas Indonesia"
-    aliases: list[str] = field(default_factory=list)  # e.g. ["University of Indonesia", "DTK UI"]
+    aliases: list[str] = field(default_factory=list)  # alternate names that count as a match, e.g. ["University of Indonesia"]
+    search_aliases: list[str] = field(default_factory=list)  # extra query terms, e.g. ["DTK UI"]
+    # Program code prefix -> keywords. The first entry is the fallback when a record's program matches none.
     program_keywords: dict[str, list[str]] = field(default_factory=dict)  # {"TK": ["Teknik Kimia", ...]}
 
 

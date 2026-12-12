@@ -8,7 +8,7 @@ Two agents build this in parallel. Each one owns separate files, so their work n
 |---|---|---|
 | `alumni_sync/core/` (models, matching, extraction, audit, status) | Claude | `claude/trusting-davinci-taz361` |
 | `alumni_sync/adapters/` (Google Sheets, CSV, column mapping) | Claude | same |
-| `alumni_sync/cli.py` + `sync_alumni_linkedin.py` compatibility shim | Claude | same |
+| `sync_alumni_linkedin.py` (CLI + legacy sync search providers + browser fallback) | Claude | same |
 | `alumni_sync/api/` (FastAPI app, routes, auth, schemas) | Claude | same |
 | `tests/test_core_*.py`, `tests/test_api_*.py` | Claude | same |
 | `alumni_sync/search/` (async providers, client, cache) | Gemini | `gemini/search-and-ops` |
@@ -23,11 +23,15 @@ Two agents build this in parallel. Each one owns separate files, so their work n
 
 ## Phases
 
-### Phase 0: refactor (Claude)
+### Phase 0: refactor (Claude) — DONE
 - Move pure logic out of `sync_alumni_linkedin.py` into `alumni_sync/core/`.
 - Make the institution configurable through `InstitutionProfile` instead of hard-coding UI/TK/TB.
 - Move Sheets and CSV I/O into `alumni_sync/adapters/`.
 - Keep `sync_alumni_linkedin.py` as a thin shim, so the existing CLI and its 12 tests still pass unchanged.
+- Result: CLI output is byte-identical on a sample CSV; core tests are in `tests/test_core.py`.
+- Core entry points for search: `core.matching.afind_candidates(..., search=client.search)` and
+  `amatch_record(...)` take any `async (query) -> list[SearchResult]`. The old synchronous providers stay in
+  `sync_alumni_linkedin.py` until `DefaultSearchClient` lands; then Claude switches the CLI to it.
 
 ### Phase 1A: search layer (Gemini, can start now)
 - Async `httpx` providers that implement `SearchProvider`: `serpapi.py`, `google_cse.py`, `brave.py`.
